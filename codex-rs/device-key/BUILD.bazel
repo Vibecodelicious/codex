@@ -22,6 +22,5 @@ objc_library(
         "LocalAuthentication",
         "Security",
     ],
-    target_compatible_with = ["@platforms//os:macos"],
     visibility = ["//visibility:private"],
 )
