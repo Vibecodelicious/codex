@@ -3360,6 +3360,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         services,
         js_repl,
         next_internal_sub_id: AtomicU64::new(0),
+        bonsai_turn_seq: AtomicU64::new(0),
     };
 
     (session, turn_context)
@@ -4672,6 +4673,7 @@ pub(crate) async fn make_session_and_context_with_dynamic_tools_and_rx(
         services,
         js_repl,
         next_internal_sub_id: AtomicU64::new(0),
+        bonsai_turn_seq: AtomicU64::new(0),
     });
 
     (session, turn_context, rx_event)
@@ -7105,4 +7107,99 @@ async fn session_start_hooks_require_project_trust_without_config_toml() -> std:
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn context_bonsai_prune_then_retrieve_round_trips_through_session() {
+    // End-to-end coverage for the Context Bonsai wiring that
+    // lands in iteration 2: the wrapper builds a `PruneInstall`,
+    // the session installs it through the replacement-history
+    // seam, the placeholder appears in the live prompt history,
+    // and a subsequent retrieve restores the archive verbatim.
+    let (session, _turn_context) = make_session_and_context().await;
+    let history = vec![
+        user_message("hello from bonsai start"),
+        assistant_message("mid-range assistant reply"),
+        user_message("final bonsai goodbye"),
+        user_message("surviving tail"),
+    ];
+    session.replace_history(history.clone(), None).await;
+
+    let args = crate::context_bonsai::PruneArgs {
+        from_pattern: "bonsai start".into(),
+        to_pattern: "bonsai goodbye".into(),
+        summary: "archived bonsai exchange".into(),
+        index_terms: vec!["bonsai".into(), "demo".into()],
+        reason: None,
+    };
+    let flags = vec![false; history.len()];
+    let install = crate::context_bonsai::build_prune_install(&history, &flags, args)
+        .expect("prune install should succeed");
+    let expected_anchor = install.anchor_id.clone();
+
+    // First retrieve BEFORE prune must fail — nothing to
+    // restore yet. This also proves the same-step guard isn't
+    // firing before a prune has happened.
+    let not_yet = session.apply_bonsai_retrieve(&expected_anchor).await;
+    assert!(
+        matches!(
+            not_yet,
+            Err(crate::context_bonsai::RetrieveError::Missing { .. })
+        ),
+        "expected Missing before prune, got {not_yet:?}"
+    );
+
+    let _turn_seq = session.apply_bonsai_prune(install.clone()).await;
+
+    // The placeholder now replaces the archived range in the
+    // live prompt history.
+    let after_prune = session.clone_history().await;
+    let expected_prefix = format!(
+        "[PRUNED: {} to {}]",
+        install.anchor_id, install.range_end_id,
+    );
+    let live_items = after_prune.raw_items();
+    assert_eq!(
+        live_items.len(),
+        2,
+        "three archived items collapse to one placeholder plus surviving tail"
+    );
+    match &live_items[0] {
+        ResponseItem::Message { content, .. } => match &content[0] {
+            ContentItem::OutputText { text } => {
+                assert!(
+                    text.starts_with(&expected_prefix),
+                    "placeholder prefix mismatch: got {text}"
+                );
+            }
+            other => panic!("unexpected placeholder content: {other:?}"),
+        },
+        other => panic!("unexpected placeholder item: {other:?}"),
+    }
+
+    // A same-step retrieve directly after prune must be refused
+    // by the guard.
+    let same_step = session.apply_bonsai_retrieve(&expected_anchor).await;
+    assert!(
+        matches!(
+            same_step,
+            Err(crate::context_bonsai::RetrieveError::Guard(
+                codex_context_bonsai::GuardError::SameStepRetrieve
+            ))
+        ),
+        "expected SameStepRetrieve, got {same_step:?}"
+    );
+
+    // Simulate the next step by bumping the session's bonsai
+    // turn counter and retrying. The archive should restore.
+    session
+        .bonsai_turn_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    session
+        .apply_bonsai_retrieve(&expected_anchor)
+        .await
+        .expect("retrieve should succeed after same-step window passes");
+
+    let restored = session.clone_history().await;
+    assert_eq!(restored.raw_items(), history.as_slice());
 }

@@ -10,6 +10,7 @@ use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
 use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
+use codex_protocol::protocol::BonsaiArchivePayload;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
@@ -34,6 +35,23 @@ pub(crate) struct SessionState {
     pub(crate) pending_session_start_source: Option<codex_hooks::SessionStartSource>,
     granted_permissions: Option<PermissionProfile>,
     next_turn_is_first: bool,
+    /// Context Bonsai archives persisted during this session. Keyed
+    /// by `anchor_id` so `context-bonsai-retrieve` can resolve an
+    /// archive in O(1) without re-reading the rollout file. Also
+    /// holds the turn sequence in which each archive was created so
+    /// the same-step-retrieve guard can fire.
+    bonsai_archives: HashMap<String, BonsaiArchiveEntry>,
+}
+
+/// Cached Context Bonsai archive entry.
+#[derive(Clone, Debug)]
+pub(crate) struct BonsaiArchiveEntry {
+    pub(crate) payload: BonsaiArchivePayload,
+    /// Monotonically increasing counter used to implement the
+    /// same-step retrieve guard. Incremented when prune installs
+    /// an archive; retrieve compares it against a session-scoped
+    /// "turn clock" to refuse retrieve in the same step.
+    pub(crate) turn_seq: u64,
 }
 
 impl SessionState {
@@ -53,7 +71,22 @@ impl SessionState {
             pending_session_start_source: None,
             granted_permissions: None,
             next_turn_is_first: true,
+            bonsai_archives: HashMap::new(),
         }
+    }
+
+    pub(crate) fn record_bonsai_archive(
+        &mut self,
+        payload: BonsaiArchivePayload,
+        turn_seq: u64,
+    ) {
+        let anchor = payload.meta.anchor_id.clone();
+        self.bonsai_archives
+            .insert(anchor, BonsaiArchiveEntry { payload, turn_seq });
+    }
+
+    pub(crate) fn bonsai_archive(&self, anchor_id: &str) -> Option<BonsaiArchiveEntry> {
+        self.bonsai_archives.get(anchor_id).cloned()
     }
 
     // History helpers
