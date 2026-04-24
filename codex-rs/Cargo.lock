@@ -2334,6 +2334,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-context-bonsai"
+version = "0.0.0"
+dependencies = [
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "ts-rs",
+]
+
+[[package]]
 name = "codex-core"
 version = "0.0.0"
 dependencies = [
@@ -2355,6 +2366,7 @@ dependencies = [
  "codex-code-mode",
  "codex-config",
  "codex-connectors",
+ "codex-context-bonsai",
  "codex-core-plugins",
  "codex-core-skills",
  "codex-exec-server",
@@ -3089,6 +3101,7 @@ dependencies = [
  "chardetng",
  "chrono",
  "codex-async-utils",
+ "codex-context-bonsai",
  "codex-execpolicy",
  "codex-network-proxy",
  "codex-utils-absolute-path",
