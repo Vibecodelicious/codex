@@ -2758,6 +2758,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "codex-config",
+ "codex-context-bonsai",
  "codex-protocol",
  "codex-utils-absolute-path",
  "futures",

@@ -27,6 +27,16 @@ pub struct UserPromptSubmitRequest {
     pub model: String,
     pub permission_mode: String,
     pub prompt: String,
+    /// 1-indexed user turn number for Context Bonsai gauge
+    /// cadence. Injection fires when `user_turn_number %
+    /// GAUGE_CADENCE_TURNS == 0`. `None` disables injection (e.g.
+    /// when the host cannot compute the turn number).
+    pub user_turn_number: Option<u32>,
+    /// Ratio of used context tokens to the model's usable window.
+    /// Feeds into `codex_context_bonsai::gauge_text_for_ratio`.
+    /// `None` or out-of-range values keep the gauge silent per
+    /// spec.
+    pub context_pressure_ratio: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -63,6 +73,10 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: UserPromptSubmitRequest,
 ) -> UserPromptSubmitOutcome {
+    // Compute the Context Bonsai gauge text once and surface it
+    // alongside user-authored hook contexts on the chosen cadence.
+    let gauge_context = bonsai_gauge_context(&request);
+
     let matched = dispatcher::select_handlers(
         handlers,
         HookEventName::UserPromptSubmit,
@@ -73,7 +87,7 @@ pub(crate) async fn run(
             hook_events: Vec::new(),
             should_stop: false,
             stop_reason: None,
-            additional_contexts: Vec::new(),
+            additional_contexts: gauge_context.into_iter().collect(),
         };
     }
 
@@ -89,11 +103,14 @@ pub(crate) async fn run(
     }) {
         Ok(input_json) => input_json,
         Err(error) => {
-            return serialization_failure_outcome(common::serialization_failure_hook_events(
-                matched,
-                Some(request.turn_id),
-                format!("failed to serialize user prompt submit hook input: {error}"),
-            ));
+            return serialization_failure_outcome(
+                common::serialization_failure_hook_events(
+                    matched,
+                    Some(request.turn_id),
+                    format!("failed to serialize user prompt submit hook input: {error}"),
+                ),
+                gauge_context.into_iter().collect(),
+            );
         }
     };
 
@@ -111,11 +128,12 @@ pub(crate) async fn run(
     let stop_reason = results
         .iter()
         .find_map(|result| result.data.stop_reason.clone());
-    let additional_contexts = common::flatten_additional_contexts(
+    let mut additional_contexts: Vec<String> = gauge_context.into_iter().collect();
+    additional_contexts.extend(common::flatten_additional_contexts(
         results
             .iter()
             .map(|result| result.data.additional_contexts_for_model.as_slice()),
-    );
+    ));
 
     UserPromptSubmitOutcome {
         hook_events: results.into_iter().map(|result| result.completed).collect(),
@@ -123,6 +141,21 @@ pub(crate) async fn run(
         stop_reason,
         additional_contexts,
     }
+}
+
+/// Build the Context Bonsai gauge additional-context string, or
+/// `None` when this turn is off-cadence or the ratio is
+/// unavailable. The cadence and ratio-to-text mapping both come
+/// from the side crate so the contract stays consistent with the
+/// other ports.
+fn bonsai_gauge_context(request: &UserPromptSubmitRequest) -> Option<String> {
+    let turn = request.user_turn_number?;
+    let cadence = codex_context_bonsai::GAUGE_CADENCE_TURNS;
+    if cadence == 0 || turn == 0 || turn % cadence != 0 {
+        return None;
+    }
+    let ratio = request.context_pressure_ratio?;
+    codex_context_bonsai::gauge_text_for_ratio(ratio).map(|reading| reading.text)
 }
 
 fn parse_completed(
@@ -258,17 +291,21 @@ fn parse_completed(
     }
 }
 
-fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> UserPromptSubmitOutcome {
+fn serialization_failure_outcome(
+    hook_events: Vec<HookCompletedEvent>,
+    additional_contexts: Vec<String>,
+) -> UserPromptSubmitOutcome {
     UserPromptSubmitOutcome {
         hook_events,
         should_stop: false,
         stop_reason: None,
-        additional_contexts: Vec::new(),
+        additional_contexts,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use codex_protocol::ThreadId;
     use codex_protocol::protocol::HookEventName;
     use codex_protocol::protocol::HookOutputEntry;
     use codex_protocol::protocol::HookOutputEntryKind;
@@ -278,7 +315,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::UserPromptSubmitHandlerData;
+    use super::UserPromptSubmitRequest;
+    use super::bonsai_gauge_context;
     use super::parse_completed;
+    use super::run;
+    use crate::engine::CommandShell;
     use crate::engine::ConfiguredHandler;
     use crate::engine::command_runner::CommandRunResult;
 
@@ -409,6 +450,76 @@ mod tests {
                 text: "blocked by policy".to_string(),
             }]
         );
+    }
+
+    fn request_with(ratio: Option<f64>, turn: Option<u32>) -> UserPromptSubmitRequest {
+        UserPromptSubmitRequest {
+            session_id: ThreadId::default(),
+            turn_id: "turn-1".to_string(),
+            cwd: test_path_buf("/tmp/cwd").abs(),
+            transcript_path: None,
+            model: "gpt-test".to_string(),
+            permission_mode: "auto".to_string(),
+            prompt: "hi".to_string(),
+            user_turn_number: turn,
+            context_pressure_ratio: ratio,
+        }
+    }
+
+    #[test]
+    fn gauge_stays_silent_off_cadence() {
+        // Cadence is 5 turns; turn 3 should not inject.
+        let r = request_with(Some(0.85), Some(3));
+        assert_eq!(bonsai_gauge_context(&r), None);
+    }
+
+    #[test]
+    fn gauge_stays_silent_without_ratio() {
+        let r = request_with(None, Some(5));
+        assert_eq!(bonsai_gauge_context(&r), None);
+    }
+
+    #[test]
+    fn gauge_stays_silent_without_turn_number() {
+        let r = request_with(Some(0.85), None);
+        assert_eq!(bonsai_gauge_context(&r), None);
+    }
+
+    #[test]
+    fn gauge_fires_on_cadence_with_urgent_text_for_high_ratio() {
+        let r = request_with(Some(0.92), Some(5));
+        let text = bonsai_gauge_context(&r).expect("gauge should fire on cadence");
+        assert!(text.starts_with("[context-bonsai]"), "wrong prefix: {text}");
+        assert!(text.contains("PRUNE NOW"), "urgent band missing: {text}");
+    }
+
+    #[tokio::test]
+    async fn gauge_context_is_surfaced_when_no_hooks_configured() {
+        // Even without user-authored hooks, the cadence-driven
+        // gauge text should reach the model.
+        let request = request_with(Some(0.5), Some(5));
+        let shell = CommandShell {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string()],
+        };
+        let outcome = run(&[], &shell, request).await;
+        assert_eq!(outcome.additional_contexts.len(), 1);
+        assert!(
+            outcome.additional_contexts[0].starts_with("[context-bonsai]"),
+            "unexpected gauge text: {}",
+            outcome.additional_contexts[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn gauge_stays_silent_when_off_cadence_and_no_hooks() {
+        let request = request_with(Some(0.5), Some(3));
+        let shell = CommandShell {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string()],
+        };
+        let outcome = run(&[], &shell, request).await;
+        assert!(outcome.additional_contexts.is_empty());
     }
 
     fn handler() -> ConfiguredHandler {
