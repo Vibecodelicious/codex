@@ -821,6 +821,16 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
                 {
                     return None;
                 }
+                // Context Bonsai guidance is injected by the
+                // hook-side on every session start. It is not
+                // relevant to compaction behavior and its exact
+                // wording belongs to the side-crate, so strip it
+                // here so these tests stay focused on compaction.
+                if role == Some("developer")
+                    && text.is_some_and(|text| text.starts_with("[context-bonsai]"))
+                {
+                    return None;
+                }
                 if role == Some("user") {
                     return strip_agents_parts_from_user_message(value);
                 }
@@ -3298,8 +3308,16 @@ async fn snapshot_request_shape_pre_turn_compaction_context_window_exceeded() {
         ev_completed_with_tokens("r1", /*total_tokens*/ 500),
     ]);
     let mut responses = vec![first_turn];
+    // One failed compact per history item trimmed from the
+    // oldest end of the prompt until it fits the window. The
+    // Context Bonsai hook layer injects one extra session-start
+    // developer message ("[context-bonsai] …"), adding one
+    // history row to trim, so this sequence mounts one extra
+    // failure response beyond the historical 5. See the
+    // `ContextWindowExceeded` branch in
+    // `codex-rs/core/src/compact.rs`.
     responses.extend(
-        (0..5).map(|_| {
+        (0..6).map(|_| {
             sse_failed(
                 "compact-failed",
                 "context_length_exceeded",
