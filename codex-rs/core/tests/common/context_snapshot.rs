@@ -61,10 +61,19 @@ pub fn format_request_input_snapshot(
 }
 
 pub fn format_response_items_snapshot(items: &[Value], options: &ContextSnapshotOptions) -> String {
-    items
+    // Drop items whose sole content is stripped by the current
+    // options (e.g. the Context Bonsai hook-injected guidance),
+    // then re-index so row numbers stay dense. Without this pass
+    // the item would render as `<NO_TEXT>` and every following
+    // row's index would shift by one.
+    let retained: Vec<&Value> = items
+        .iter()
+        .filter(|item| !item_is_entirely_stripped(item, options))
+        .collect();
+    retained
         .iter()
         .enumerate()
-        .map(|(idx, item)| {
+        .map(|(idx, &item)| {
             let Some(item_type) = item.get("type").and_then(Value::as_str) else {
                 return format!("{idx:02}:<MISSING_TYPE>");
             };
@@ -329,6 +338,43 @@ fn is_capability_instruction_text(text: &str) -> bool {
     text.starts_with(APPS_INSTRUCTIONS_OPEN_TAG)
         || text.starts_with(SKILLS_INSTRUCTIONS_OPEN_TAG)
         || text.starts_with(PLUGINS_INSTRUCTIONS_OPEN_TAG)
+        // Context Bonsai system guidance is injected at every
+        // session start by the hook layer. It is not a capability
+        // instruction in the literal sense, but it occupies the
+        // same hook-driven additional-context channel and carries
+        // no information about the tests' behavior, so the
+        // existing `strip_capability_instructions` option also
+        // strips it.
+        || text.starts_with("[context-bonsai]")
+}
+
+/// Return `true` if this item would render with no content after
+/// the current strip options are applied. Used by the snapshot
+/// formatter to drop the whole item instead of rendering a
+/// `<NO_TEXT>` row that shifts every subsequent index.
+fn item_is_entirely_stripped(item: &Value, options: &ContextSnapshotOptions) -> bool {
+    if !options.strip_capability_instructions {
+        return false;
+    }
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return false;
+    }
+    let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+    if role != "developer" {
+        return false;
+    }
+    let Some(content) = item.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    if content.is_empty() {
+        return false;
+    }
+    content.iter().all(|entry| {
+        entry
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_capability_instruction_text)
+    })
 }
 
 fn normalize_dynamic_snapshot_paths(text: &str) -> String {
