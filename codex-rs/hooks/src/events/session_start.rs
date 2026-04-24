@@ -79,6 +79,13 @@ pub(crate) async fn run(
     request: SessionStartRequest,
     turn_id: Option<String>,
 ) -> SessionStartOutcome {
+    // Context Bonsai system guidance is injected unconditionally
+    // at session start so the model learns about the prune/retrieve
+    // tools and the archive-by-anchor contract without waiting for
+    // any user-authored hook to fire. The exact wording is owned
+    // by the side crate so every port stays in sync.
+    let bonsai_guidance = codex_context_bonsai::BONSAI_GUIDANCE.to_string();
+
     let matched = dispatcher::select_handlers(
         handlers,
         HookEventName::SessionStart,
@@ -89,7 +96,7 @@ pub(crate) async fn run(
             hook_events: Vec::new(),
             should_stop: false,
             stop_reason: None,
-            additional_contexts: Vec::new(),
+            additional_contexts: vec![bonsai_guidance],
         };
     }
 
@@ -103,11 +110,14 @@ pub(crate) async fn run(
     )) {
         Ok(input_json) => input_json,
         Err(error) => {
-            return serialization_failure_outcome(common::serialization_failure_hook_events(
-                matched,
-                turn_id,
-                format!("failed to serialize session start hook input: {error}"),
-            ));
+            return serialization_failure_outcome(
+                common::serialization_failure_hook_events(
+                    matched,
+                    turn_id,
+                    format!("failed to serialize session start hook input: {error}"),
+                ),
+                vec![bonsai_guidance],
+            );
         }
     };
 
@@ -125,11 +135,12 @@ pub(crate) async fn run(
     let stop_reason = results
         .iter()
         .find_map(|result| result.data.stop_reason.clone());
-    let additional_contexts = common::flatten_additional_contexts(
+    let mut additional_contexts = vec![bonsai_guidance];
+    additional_contexts.extend(common::flatten_additional_contexts(
         results
             .iter()
             .map(|result| result.data.additional_contexts_for_model.as_slice()),
-    );
+    ));
 
     SessionStartOutcome {
         hook_events: results.into_iter().map(|result| result.completed).collect(),
@@ -237,17 +248,21 @@ fn parse_completed(
     }
 }
 
-fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> SessionStartOutcome {
+fn serialization_failure_outcome(
+    hook_events: Vec<HookCompletedEvent>,
+    additional_contexts: Vec<String>,
+) -> SessionStartOutcome {
     SessionStartOutcome {
         hook_events,
         should_stop: false,
         stop_reason: None,
-        additional_contexts: Vec::new(),
+        additional_contexts,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use codex_protocol::ThreadId;
     use codex_protocol::protocol::HookEventName;
     use codex_protocol::protocol::HookOutputEntry;
     use codex_protocol::protocol::HookOutputEntryKind;
@@ -257,7 +272,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::SessionStartHandlerData;
+    use super::SessionStartRequest;
+    use super::SessionStartSource;
     use super::parse_completed;
+    use super::run;
+    use crate::engine::CommandShell;
     use crate::engine::ConfiguredHandler;
     use crate::engine::command_runner::CommandRunResult;
 
@@ -350,6 +369,32 @@ mod tests {
                 kind: HookOutputEntryKind::Error,
                 text: "hook returned invalid session start JSON output".to_string(),
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn bonsai_guidance_is_injected_when_no_hooks_configured() {
+        // The Context Bonsai contract injects guidance at session
+        // start so the model always sees it, even when no
+        // user-authored hooks are configured.
+        let request = SessionStartRequest {
+            session_id: ThreadId::default(),
+            cwd: test_path_buf("/tmp/cwd").abs(),
+            transcript_path: None,
+            model: "gpt-test".to_string(),
+            permission_mode: "auto".to_string(),
+            source: SessionStartSource::Startup,
+        };
+        let shell = CommandShell {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string()],
+        };
+        let outcome = run(&[], &shell, request, None).await;
+        assert!(outcome.hook_events.is_empty());
+        assert_eq!(outcome.additional_contexts.len(), 1);
+        assert_eq!(
+            outcome.additional_contexts[0],
+            codex_context_bonsai::BONSAI_GUIDANCE
         );
     }
 

@@ -255,6 +255,8 @@ pub(crate) async fn run_user_prompt_submit_hooks(
     turn_context: &Arc<TurnContext>,
     prompt: String,
 ) -> HookRuntimeOutcome {
+    let (user_turn_number, context_pressure_ratio) =
+        bonsai_gauge_inputs_for_turn(sess, turn_context).await;
     let request = UserPromptSubmitRequest {
         session_id: sess.conversation_id,
         turn_id: turn_context.sub_id.clone(),
@@ -263,6 +265,8 @@ pub(crate) async fn run_user_prompt_submit_hooks(
         model: turn_context.model_info.slug.clone(),
         permission_mode: hook_permission_mode(turn_context),
         prompt,
+        user_turn_number,
+        context_pressure_ratio,
     };
     let preview_runs = sess.hooks().preview_user_prompt_submit(&request);
     run_context_injecting_hook(
@@ -501,6 +505,32 @@ fn hook_permission_mode(turn_context: &TurnContext) -> String {
         | AskForApproval::Granular(_) => "default",
     }
     .to_string()
+}
+
+/// Compute the Context Bonsai gauge inputs for the current
+/// turn: the 1-indexed user turn number (counted from
+/// `is_user_turn_boundary` rows in the live history, plus the
+/// turn that just fired) and the context-pressure ratio used to
+/// pick a gauge band. Either input is `None` when the
+/// corresponding signal is unavailable, which keeps the gauge
+/// silent per spec.
+async fn bonsai_gauge_inputs_for_turn(
+    sess: &Session,
+    turn_context: &TurnContext,
+) -> (Option<u32>, Option<f64>) {
+    let history = sess.clone_history().await;
+    let previous_turns: usize = history
+        .raw_items()
+        .iter()
+        .filter(|item| crate::context_manager::is_user_turn_boundary(item))
+        .count();
+    let user_turn_number: Option<u32> = u32::try_from(previous_turns.saturating_add(1)).ok();
+    let used_tokens = sess.get_total_token_usage().await;
+    let context_pressure_ratio = turn_context
+        .model_context_window()
+        .filter(|window| *window > 0)
+        .map(|window| used_tokens as f64 / window as f64);
+    (user_turn_number, context_pressure_ratio)
 }
 
 #[cfg(test)]
