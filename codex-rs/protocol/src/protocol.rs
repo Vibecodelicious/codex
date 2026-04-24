@@ -2983,11 +2983,29 @@ pub enum RolloutItem {
     EventMsg(EventMsg),
 }
 
+/// Persisted bonsai archive payload attached to a compaction
+/// rollout item. This is a type alias over the side-crate
+/// [`codex_context_bonsai::BonsaiArchivePayload`] instantiated with
+/// [`ResponseItem`] so the rollout file embeds real Codex history
+/// items for retrieve.
+pub type BonsaiArchivePayload = codex_context_bonsai::BonsaiArchivePayload<ResponseItem>;
+
+/// Re-export of the metadata portion of the bonsai payload. Defined
+/// in the side crate so placeholder rendering and guard logic can
+/// live outside `codex-core`.
+pub use codex_context_bonsai::BonsaiArchiveMeta;
+
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
 pub struct CompactedItem {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_history: Option<Vec<ResponseItem>>,
+    /// Optional Context Bonsai archive payload. When present, this
+    /// rollout item represents a bonsai prune rather than a regular
+    /// summarizing compaction. `None` for legacy entries and for
+    /// non-bonsai compactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bonsai_archive: Option<BonsaiArchivePayload>,
 }
 
 impl From<CompactedItem> for ResponseItem {
