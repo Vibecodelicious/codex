@@ -7190,16 +7190,101 @@ async fn context_bonsai_prune_then_retrieve_round_trips_through_session() {
         "expected SameStepRetrieve, got {same_step:?}"
     );
 
-    // Simulate the next step by bumping the session's bonsai
-    // turn counter and retrying. The archive should restore.
+    // Drive a real user-turn boundary through the production
+    // entrypoint so `bonsai_turn_seq` advances the same way it
+    // would in a live session. The same-step guard should now let
+    // the retrieve through.
+    let turn_input = vec![UserInput::Text {
+        text: "next turn after prune".to_string(),
+        text_elements: Vec::new(),
+    }];
+    let turn_response_item = user_message("next turn after prune");
     session
-        .bonsai_turn_seq
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        .record_user_prompt_and_emit_turn_item(
+            &_turn_context,
+            &turn_input,
+            turn_response_item,
+        )
+        .await;
+
     session
         .apply_bonsai_retrieve(&expected_anchor)
         .await
         .expect("retrieve should succeed after same-step window passes");
 
     let restored = session.clone_history().await;
-    assert_eq!(restored.raw_items(), history.as_slice());
+    // The restored history contains the original archived items
+    // plus the extra user turn we drove through the production
+    // boundary. Assert the archived prefix matches verbatim.
+    assert_eq!(
+        &restored.raw_items()[..history.len()],
+        history.as_slice(),
+        "archived range restored verbatim",
+    );
+}
+
+/// Regression test for iter-3 C1-new: the same-step retrieve
+/// guard must track real user-turn boundaries, not just prune
+/// events. Exercise the production path
+/// `record_user_prompt_and_emit_turn_item` and confirm a prune →
+/// user-turn → retrieve sequence succeeds without requiring a
+/// second prune to unlock the counter.
+#[tokio::test]
+async fn context_bonsai_retrieve_unblocks_after_real_user_turn_boundary() {
+    let (session, turn_context) = make_session_and_context().await;
+    let history = vec![
+        user_message("regression start marker"),
+        assistant_message("regression mid reply"),
+        user_message("regression end marker"),
+        user_message("surviving tail"),
+    ];
+    session.replace_history(history.clone(), None).await;
+
+    let args = crate::context_bonsai::PruneArgs {
+        from_pattern: "regression start marker".into(),
+        to_pattern: "regression end marker".into(),
+        summary: "archived regression span".into(),
+        index_terms: vec!["regression".into()],
+        reason: None,
+    };
+    let flags = vec![false; history.len()];
+    let install = crate::context_bonsai::build_prune_install(&history, &flags, args)
+        .expect("prune install should succeed");
+    let expected_anchor = install.anchor_id.clone();
+
+    let _turn_seq = session.apply_bonsai_prune(install.clone()).await;
+
+    // Immediately after prune retrieve must be rejected as
+    // same-step.
+    let same_step = session.apply_bonsai_retrieve(&expected_anchor).await;
+    assert!(
+        matches!(
+            same_step,
+            Err(crate::context_bonsai::RetrieveError::Guard(
+                codex_context_bonsai::GuardError::SameStepRetrieve
+            ))
+        ),
+        "expected SameStepRetrieve immediately after prune, got {same_step:?}"
+    );
+
+    // A single real user-turn advances the counter via the
+    // production entrypoint. No manual `fetch_add` in this test —
+    // that's the point of the regression.
+    let turn_input = vec![UserInput::Text {
+        text: "another turn".to_string(),
+        text_elements: Vec::new(),
+    }];
+    let turn_response_item = user_message("another turn");
+    session
+        .record_user_prompt_and_emit_turn_item(
+            &turn_context,
+            &turn_input,
+            turn_response_item,
+        )
+        .await;
+
+    session
+        .apply_bonsai_retrieve(&expected_anchor)
+        .await
+        .expect("retrieve must succeed after one real user-turn boundary");
 }
