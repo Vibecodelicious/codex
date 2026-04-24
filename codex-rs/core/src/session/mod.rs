@@ -1241,9 +1241,36 @@ impl Session {
             reconstructed_rollout.reference_context_item,
         )
         .await;
+        self.rehydrate_bonsai_archives(rollout_items).await;
         self.set_previous_turn_settings(previous_turn_settings.clone())
             .await;
         previous_turn_settings
+    }
+
+    /// Walk the replayed rollout and repopulate
+    /// `SessionState::bonsai_archives` from any persisted
+    /// `CompactedItem.bonsai_archive` rows. Without this step the
+    /// live archive cache stays empty after resume, so
+    /// `context-bonsai-retrieve` would return `Missing` for every
+    /// pre-resume anchor even though the payload is still on disk.
+    ///
+    /// Pre-resume archives receive sentinel turn sequence numbers
+    /// starting at `u64::MAX` and counting down so they cannot
+    /// collide with live-session prune counters. The same-step
+    /// retrieve guard compares `current_seq == entry.turn_seq + 1`;
+    /// sentinels are far outside any live counter range, so the
+    /// guard always evaluates to false and retrieve proceeds.
+    async fn rehydrate_bonsai_archives(&self, rollout_items: &[RolloutItem]) {
+        let mut state = self.state.lock().await;
+        let mut next_sentinel = u64::MAX;
+        for item in rollout_items {
+            if let RolloutItem::Compacted(compacted) = item
+                && let Some(payload) = compacted.bonsai_archive.as_ref()
+            {
+                state.record_bonsai_archive(payload.clone(), next_sentinel);
+                next_sentinel = next_sentinel.saturating_sub(1);
+            }
+        }
     }
 
     fn last_token_info_from_rollout(rollout_items: &[RolloutItem]) -> Option<TokenUsageInfo> {
@@ -2475,11 +2502,18 @@ impl Session {
                 .ok_or_else(|| crate::context_bonsai::RetrieveError::Missing {
                     anchor_id: anchor_id.to_string(),
                 })?;
-            // `bonsai_turn_seq` is incremented by prune; a retrieve
-            // in the same step as the prune means `current_seq ==
-            // entry.turn_seq + 1` (prune just incremented past
-            // `turn_seq`, no other prune ran). Guard against it.
-            let same_step = current_seq == entry.turn_seq + 1;
+            // `bonsai_turn_seq` is incremented by prune and at
+            // every user-turn boundary; a retrieve in the same
+            // step as the prune means `current_seq == entry.turn_seq
+            // + 1` (prune just incremented past `turn_seq`, no
+            // other boundary advanced the counter). Use
+            // `saturating_add` so sentinel `turn_seq` values near
+            // `u64::MAX` (assigned on resume by
+            // `rehydrate_bonsai_archives`) cannot overflow —
+            // sentinel entries saturate to `u64::MAX`, which is
+            // never equal to any live `current_seq`, so the guard
+            // correctly evaluates to false for resumed archives.
+            let same_step = current_seq == entry.turn_seq.saturating_add(1);
             (entry.payload, same_step)
         };
         let live_history = {

@@ -1604,3 +1604,89 @@ async fn reconstruct_history_bonsai_archive_payload_survives_resume() {
 
     let _ = turn_context;
 }
+
+#[tokio::test]
+async fn reconstruct_bonsai_archive_rehydrates_retrieve_path_after_resume() {
+    // E2E regression for iter-3 H2: the full retrieve-after-resume
+    // path must work. Prune in a session, capture the rollout
+    // items that would hit disk, drop the session, construct a
+    // fresh session with those rollout items as `Resumed` history,
+    // and confirm `apply_bonsai_retrieve` restores the archived
+    // range verbatim. Without the rehydration step in
+    // `apply_rollout_reconstruction`, the new session's
+    // `bonsai_archives` cache stays empty and retrieve returns
+    // `Missing`.
+    let (source_session, _source_ctx) = make_session_and_context().await;
+    let original_history = vec![
+        user_message("resume-start-marker"),
+        assistant_message("resume-mid-marker"),
+        user_message("resume-end-marker"),
+    ];
+    let flags = vec![false; original_history.len()];
+    let args = crate::context_bonsai::PruneArgs {
+        from_pattern: "resume-start-marker".into(),
+        to_pattern: "resume-end-marker".into(),
+        summary: "archived resume exchange".into(),
+        index_terms: vec!["resume".into()],
+        reason: None,
+    };
+    let install = crate::context_bonsai::build_prune_install(&original_history, &flags, args)
+        .expect("prune install should succeed");
+    let expected_anchor = install.anchor_id.clone();
+    let compacted_item = install.compacted_item.clone();
+
+    // Drive the prune so history and turn-sequence state match
+    // a real session that persisted the archive.
+    source_session.replace_history(original_history.clone(), None).await;
+    let _ = source_session.apply_bonsai_prune(install).await;
+
+    // Serialize the compacted rollout item to prove it survives
+    // disk round-trip, and hand it to a fresh session.
+    let serialized = serde_json::to_string(&RolloutItem::Compacted(compacted_item))
+        .expect("serialize compacted rollout item");
+    let resumed: RolloutItem = serde_json::from_str(&serialized)
+        .expect("deserialize compacted rollout item");
+
+    let (resumed_session, resumed_ctx) = make_session_and_context().await;
+    resumed_session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: ThreadId::default(),
+            history: vec![resumed],
+            rollout_path: PathBuf::from("/tmp/resume-bonsai-e2e.jsonl"),
+        }))
+        .await;
+
+    // Drive one real user-turn boundary so the same-step guard
+    // does not interfere. Sentinel turn-seqs assigned on resume
+    // live near `u64::MAX` which puts them well outside the live
+    // counter range; this boundary confirms that retrieve is
+    // driven by the rehydrated cache, not by any post-resume
+    // prune.
+    let turn_input = vec![UserInput::Text {
+        text: "first turn after resume".to_string(),
+        text_elements: Vec::new(),
+    }];
+    let turn_response_item = user_message("first turn after resume");
+    resumed_session
+        .record_user_prompt_and_emit_turn_item(
+            &resumed_ctx,
+            &turn_input,
+            turn_response_item,
+        )
+        .await;
+
+    resumed_session
+        .apply_bonsai_retrieve(&expected_anchor)
+        .await
+        .expect("retrieve must succeed against rehydrated archive cache");
+
+    let restored = resumed_session.clone_history().await;
+    let raw = restored.raw_items();
+    // The first `original_history.len()` items of the restored
+    // history must match the archived range verbatim.
+    assert_eq!(
+        &raw[..original_history.len()],
+        original_history.as_slice(),
+        "archived range restored verbatim after resume",
+    );
+}
