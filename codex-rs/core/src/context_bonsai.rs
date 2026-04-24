@@ -123,19 +123,20 @@ fn extract_text(item: &ResponseItem) -> &str {
         ResponseItem::Reasoning {
             summary, content, ..
         } => {
-            if let Some(items) = content.as_ref() {
-                if let Some(text) = items.iter().find_map(|c| match c {
+            if let Some(items) = content.as_ref()
+                && let Some(text) = items.iter().map(|c| match c {
                     ReasoningItemContent::ReasoningText { text }
-                    | ReasoningItemContent::Text { text } => Some(text.as_str()),
-                }) {
-                    return text;
-                }
+                    | ReasoningItemContent::Text { text } => text.as_str(),
+                }).next()
+            {
+                return text;
             }
             summary
                 .iter()
-                .find_map(|s| match s {
-                    ReasoningItemReasoningSummary::SummaryText { text } => Some(text.as_str()),
+                .map(|s| match s {
+                    ReasoningItemReasoningSummary::SummaryText { text } => text.as_str(),
                 })
+                .next()
                 .unwrap_or("")
         }
         ResponseItem::CustomToolCallOutput { .. }
@@ -342,40 +343,39 @@ fn compute_malformed_flags(
         }
     }
 
+    // Compute orphan flags and mask archived rows in a single
+    // pass. Rows inside an existing archive cannot be malformed for
+    // the purposes of pruning: the guard layer already refuses to
+    // treat them as boundaries.
     let flags = history
         .iter()
-        .map(|item| match item {
-            ResponseItem::FunctionCall { call_id, .. }
-            | ResponseItem::CustomToolCall { call_id, .. } => {
-                !call_ids_with_output.contains(call_id.as_str())
-            }
-            ResponseItem::LocalShellCall {
-                call_id: Some(call_id),
-                ..
-            }
-            | ResponseItem::ToolSearchCall {
-                call_id: Some(call_id),
-                ..
-            } => !call_ids_with_output.contains(call_id.as_str()),
-            ResponseItem::FunctionCallOutput { call_id, .. }
-            | ResponseItem::CustomToolCallOutput { call_id, .. } => {
-                !call_ids_with_call.contains(call_id.as_str())
-            }
-            ResponseItem::ToolSearchOutput {
-                call_id: Some(call_id),
-                ..
-            } => !call_ids_with_call.contains(call_id.as_str()),
-            _ => false,
-        })
-        .collect::<Vec<bool>>();
-
-    // Rows inside an existing archive cannot be malformed for the
-    // purposes of pruning: the guard layer already refuses to
-    // treat them as boundaries.
-    let flags = flags
-        .into_iter()
         .zip(archived_flags.iter())
-        .map(|(flag, archived)| flag && !archived)
+        .map(|(item, archived)| {
+            let orphan = match item {
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } => {
+                    !call_ids_with_output.contains(call_id.as_str())
+                }
+                ResponseItem::LocalShellCall {
+                    call_id: Some(call_id),
+                    ..
+                }
+                | ResponseItem::ToolSearchCall {
+                    call_id: Some(call_id),
+                    ..
+                } => !call_ids_with_output.contains(call_id.as_str()),
+                ResponseItem::FunctionCallOutput { call_id, .. }
+                | ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                    !call_ids_with_call.contains(call_id.as_str())
+                }
+                ResponseItem::ToolSearchOutput {
+                    call_id: Some(call_id),
+                    ..
+                } => !call_ids_with_call.contains(call_id.as_str()),
+                _ => false,
+            };
+            orphan && !archived
+        })
         .collect();
 
     Ok(flags)

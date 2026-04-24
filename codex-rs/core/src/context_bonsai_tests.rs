@@ -5,7 +5,6 @@ use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::RolloutItem;
 
 fn user_message(id: &str, text: &str) -> ResponseItem {
@@ -327,7 +326,7 @@ fn extract_text_returns_reasoning_content_for_matching() {
         encrypted_content: None,
     };
     let flags = [false];
-    let projections = vec![project_message_for_matching(
+    let projections = [project_message_for_matching(
         &item,
         "reasoning-1",
         false,
