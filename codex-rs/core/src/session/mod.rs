@@ -2479,6 +2479,76 @@ impl Session {
         self.services.model_client.advance_window_generation();
     }
 
+    /// Install a Context Bonsai prune install: atomically replace
+    /// live history with the placeholder-bearing snapshot, persist
+    /// the rollout item carrying both the replacement history and
+    /// the archive payload, and cache the archive in memory so
+    /// `context-bonsai-retrieve` can resolve it in O(1).
+    ///
+    /// Returns the `turn_seq` stamped onto the archive; the
+    /// retrieve handler compares it against the current session
+    /// `bonsai_turn_seq` to enforce the same-step guard.
+    pub(crate) async fn apply_bonsai_prune(
+        &self,
+        install: crate::context_bonsai::PruneInstall,
+    ) -> u64 {
+        let turn_seq = self
+            .bonsai_turn_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Cache the archive payload before we drop the state lock
+        // inside `replace_compacted_history` so a subsequent
+        // retrieve call always sees the freshly installed archive.
+        if let Some(payload) = install.compacted_item.bonsai_archive.clone() {
+            let mut state = self.state.lock().await;
+            state.record_bonsai_archive(payload, turn_seq);
+        }
+        self.replace_compacted_history(
+            install.replacement_history,
+            /*reference_context_item*/ None,
+            install.compacted_item,
+        )
+        .await;
+        turn_seq
+    }
+
+    /// Restore a previously archived bonsai range identified by
+    /// `anchor_id`. Fails when the archive is unknown or the
+    /// retrieve would land in the same turn that created it.
+    pub(crate) async fn apply_bonsai_retrieve(
+        &self,
+        anchor_id: &str,
+    ) -> Result<(), crate::context_bonsai::RetrieveError> {
+        let current_seq = self
+            .bonsai_turn_seq
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (payload, same_step) = {
+            let state = self.state.lock().await;
+            let entry = state
+                .bonsai_archive(anchor_id)
+                .ok_or_else(|| crate::context_bonsai::RetrieveError::Missing {
+                    anchor_id: anchor_id.to_string(),
+                })?;
+            // `bonsai_turn_seq` is incremented by prune; a retrieve
+            // in the same step as the prune means `current_seq ==
+            // entry.turn_seq + 1` (prune just incremented past
+            // `turn_seq`, no other prune ran). Guard against it.
+            let same_step = current_seq == entry.turn_seq + 1;
+            (entry.payload, same_step)
+        };
+        let live_history = {
+            let state = self.state.lock().await;
+            state.clone_history().raw_items().to_vec()
+        };
+        let restored = crate::context_bonsai::build_retrieve_install(
+            &live_history,
+            &payload,
+            same_step,
+        )?;
+        self.replace_history(restored, /*reference_context_item*/ None)
+            .await;
+        Ok(())
+    }
+
     async fn persist_rollout_response_items(&self, items: &[ResponseItem]) {
         let rollout_items: Vec<RolloutItem> = items
             .iter()

@@ -27,6 +27,11 @@ pub(crate) struct Session {
     pub(crate) services: SessionServices,
     pub(super) js_repl: Arc<JsReplHandle>,
     pub(super) next_internal_sub_id: AtomicU64,
+    /// Monotonically increasing counter stamped onto every
+    /// `CompactedItem` installed via the Context Bonsai prune
+    /// path, and consulted by the retrieve handler to enforce the
+    /// same-step guard.
+    pub(super) bonsai_turn_seq: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -800,6 +805,7 @@ impl Session {
                 services,
                 js_repl,
                 next_internal_sub_id: AtomicU64::new(0),
+                bonsai_turn_seq: AtomicU64::new(0),
             });
             if let Some(network_policy_decider_session) = network_policy_decider_session {
                 let mut guard = network_policy_decider_session.write().await;
