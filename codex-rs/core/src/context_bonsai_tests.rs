@@ -1,7 +1,12 @@
 use super::*;
 use codex_context_bonsai::GuardError;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::ReasoningItemContent;
+use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::CompactedItem;
+use codex_protocol::protocol::RolloutItem;
 
 fn user_message(id: &str, text: &str) -> ResponseItem {
     ResponseItem::Message {
@@ -49,8 +54,18 @@ fn build_prune_install_replaces_range_with_placeholder() {
     let flags = vec![false; history.len()];
     let install = build_prune_install(&history, &flags, sample_args()).unwrap();
 
-    assert_eq!(install.anchor_id, "m1");
-    assert_eq!(install.range_end_id, "m4");
+    // Anchor ids are derived from content so they survive resume
+    // even though `ResponseItem::Message.id` is not serialized.
+    assert!(
+        install.anchor_id.starts_with("bonsai-anchor-"),
+        "expected content-hashed anchor, got {}",
+        install.anchor_id
+    );
+    assert!(
+        install.range_end_id.starts_with("bonsai-anchor-"),
+        "expected content-hashed range_end_id, got {}",
+        install.range_end_id
+    );
     // 5 original items - 4 archived + 1 placeholder = 2
     assert_eq!(install.replacement_history.len(), 2);
 
@@ -62,7 +77,12 @@ fn build_prune_install_replaces_range_with_placeholder() {
                 ContentItem::OutputText { text } => text.clone(),
                 other => panic!("unexpected content item: {other:?}"),
             };
-            assert!(text.starts_with("[PRUNED: m1 to m4]"));
+            let expected_prefix =
+                format!("[PRUNED: {} to {}]", install.anchor_id, install.range_end_id);
+            assert!(
+                text.starts_with(&expected_prefix),
+                "expected prefix {expected_prefix}, got {text}"
+            );
             assert!(text.contains("archived greeting exchange"));
             assert!(text.contains("Index: greeting, intro"));
         }
@@ -83,8 +103,8 @@ fn build_prune_install_replaces_range_with_placeholder() {
         .bonsai_archive
         .as_ref()
         .expect("bonsai archive present");
-    assert_eq!(payload.meta.anchor_id, "m1");
-    assert_eq!(payload.meta.range_end_id, "m4");
+    assert_eq!(payload.meta.anchor_id, install.anchor_id);
+    assert_eq!(payload.meta.range_end_id, install.range_end_id);
     assert_eq!(payload.archived_history.len(), 4);
     assert_eq!(payload.meta.reason.as_deref(), Some("older completed block"));
 }
@@ -190,17 +210,28 @@ fn find_archive_by_anchor_returns_matching_payload() {
     let history = vec![user_message("m1", "hello"), assistant_message("m2", "goodbye")];
     let flags = vec![false; history.len()];
     let install = build_prune_install(&history, &flags, sample_args()).unwrap();
+    let anchor = install.anchor_id.clone();
+    let expected_end = install.range_end_id.clone();
     let compactions = vec![install.compacted_item];
-    let found = find_archive_by_anchor(&compactions, "m1").expect("found");
-    assert_eq!(found.meta.range_end_id, "m2");
+    let found = find_archive_by_anchor(&compactions, &anchor).expect("found");
+    assert_eq!(found.meta.range_end_id, expected_end);
 
     assert!(find_archive_by_anchor(&compactions, "unknown").is_none());
 }
 
 #[test]
-fn default_item_id_prefers_own_id_then_index() {
-    let with_id = user_message("custom", "x");
-    assert_eq!(default_item_id(&with_id, 5), "custom");
+fn default_item_id_hashes_message_content_because_id_is_not_persisted() {
+    // `ResponseItem::Message.id` has `#[serde(default, skip_serializing)]`
+    // so even a populated `Some(..)` is dropped by the rollout. Anchor
+    // ids must therefore be derived from content, never from the
+    // runtime-only id field. Both branches below fall through to the
+    // stable hashed strategy.
+    let with_runtime_id = user_message("custom", "x");
+    let computed = default_item_id(&with_runtime_id, 5);
+    assert!(
+        computed.starts_with("bonsai-anchor-"),
+        "expected content-hashed anchor, got {computed}"
+    );
 
     let without_id = ResponseItem::Message {
         id: None,
@@ -209,5 +240,231 @@ fn default_item_id_prefers_own_id_then_index() {
         end_turn: None,
         phase: None,
     };
-    assert_eq!(default_item_id(&without_id, 3), "idx-3");
+    let fallback = default_item_id(&without_id, 3);
+    assert!(
+        fallback.starts_with("bonsai-anchor-"),
+        "expected content-hashed anchor, got {fallback}"
+    );
+}
+
+#[test]
+fn default_item_id_is_stable_across_rollout_round_trip() {
+    // The canonical retrieve-by-anchor contract requires anchor
+    // ids to survive resume. After serde round-trip the runtime
+    // `id` field is gone but the hashed id must still match the
+    // pre-serialization result.
+    let history = vec![
+        user_message("m1", "hello, world"),
+        assistant_message("m2", "reply one"),
+        user_message("m3", "reply two"),
+        assistant_message("m4", "goodbye now"),
+    ];
+    let before: Vec<String> = history
+        .iter()
+        .enumerate()
+        .map(|(i, item)| default_item_id(item, i))
+        .collect();
+
+    let serialized = serde_json::to_string(&history).expect("serialize history");
+    let restored: Vec<ResponseItem> =
+        serde_json::from_str(&serialized).expect("deserialize history");
+    let after: Vec<String> = restored
+        .iter()
+        .enumerate()
+        .map(|(i, item)| default_item_id(item, i))
+        .collect();
+
+    assert_eq!(before, after);
+    for id in &before {
+        assert!(
+            id.starts_with("bonsai-anchor-"),
+            "expected content-hashed anchor, got {id}"
+        );
+    }
+}
+
+#[test]
+fn prune_install_anchor_survives_compacted_item_round_trip() {
+    // End-to-end check that the anchor id persisted into the
+    // `CompactedItem` remains meaningful after serialization. If
+    // `default_item_id` reintroduced `idx-*` or depended on the
+    // runtime `id` field, this round-trip would shift.
+    let history = vec![
+        user_message("m1", "hello, world"),
+        assistant_message("m2", "reply one"),
+        user_message("m3", "reply two"),
+        assistant_message("m4", "goodbye now"),
+        user_message("m5", "after"),
+    ];
+    let flags = vec![false; history.len()];
+    let install = build_prune_install(&history, &flags, sample_args()).unwrap();
+    let item = install.compacted_item.clone();
+
+    let rollout = RolloutItem::Compacted(item);
+    let serialized = serde_json::to_string(&rollout).expect("serialize rollout item");
+    let deserialized: RolloutItem = serde_json::from_str(&serialized).expect("deserialize");
+    let RolloutItem::Compacted(round_tripped) = deserialized else {
+        panic!("expected Compacted variant");
+    };
+    let payload = round_tripped
+        .bonsai_archive
+        .as_ref()
+        .expect("archive present after round trip");
+    assert_eq!(payload.meta.anchor_id, install.anchor_id);
+    assert_eq!(payload.meta.range_end_id, install.range_end_id);
+}
+
+#[test]
+fn extract_text_returns_reasoning_content_for_matching() {
+    let item = ResponseItem::Reasoning {
+        id: String::new(),
+        summary: vec![ReasoningItemReasoningSummary::SummaryText {
+            text: "planning the refactor".to_string(),
+        }],
+        content: Some(vec![ReasoningItemContent::ReasoningText {
+            text: "weighing the trade-offs".to_string(),
+        }]),
+        encrypted_content: None,
+    };
+    let flags = [false];
+    let projections = vec![project_message_for_matching(
+        &item,
+        "reasoning-1",
+        false,
+        false,
+    )];
+    assert_eq!(projections[0].text, "weighing the trade-offs");
+    let _ = flags;
+}
+
+#[test]
+fn build_prune_install_matches_reasoning_content_in_patterns() {
+    let history = vec![
+        user_message("m1", "hello there"),
+        ResponseItem::Reasoning {
+            id: String::new(),
+            summary: Vec::new(),
+            content: Some(vec![ReasoningItemContent::ReasoningText {
+                text: "bonsai-needle planning".to_string(),
+            }]),
+            encrypted_content: None,
+        },
+        assistant_message("m2", "done"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "hello".into(),
+        to_pattern: "bonsai-needle".into(),
+        ..sample_args()
+    };
+    let install = build_prune_install(&history, &flags, args).expect("reasoning matchable");
+    // The archived range must span the reasoning row.
+    let payload = install
+        .compacted_item
+        .bonsai_archive
+        .as_ref()
+        .expect("archive");
+    assert_eq!(payload.archived_history.len(), 2);
+    assert!(matches!(
+        payload.archived_history[1],
+        ResponseItem::Reasoning { .. }
+    ));
+}
+
+fn function_call(call_id: &str, name: &str, args_json: &str) -> ResponseItem {
+    ResponseItem::FunctionCall {
+        id: None,
+        name: name.to_string(),
+        namespace: None,
+        arguments: args_json.to_string(),
+        call_id: call_id.to_string(),
+    }
+}
+
+fn function_call_output(call_id: &str, text: &str) -> ResponseItem {
+    ResponseItem::FunctionCallOutput {
+        call_id: call_id.to_string(),
+        output: FunctionCallOutputPayload {
+            body: codex_protocol::models::FunctionCallOutputBody::Text(text.to_string()),
+            success: Some(true),
+        },
+    }
+}
+
+#[test]
+fn build_prune_install_passes_when_tool_call_pair_is_complete_in_range() {
+    let history = vec![
+        user_message("m1", "start work"),
+        function_call("call-a", "shell", r#"{"cmd":"ls"}"#),
+        function_call_output("call-a", "entries"),
+        assistant_message("m4", "end work"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "start work".into(),
+        to_pattern: "end work".into(),
+        ..sample_args()
+    };
+    // Complete pair + message boundaries should prune cleanly.
+    let install =
+        build_prune_install(&history, &flags, args).expect("complete pair must not flag malformed");
+    assert_eq!(install.replacement_history.len(), 1);
+}
+
+#[test]
+fn build_prune_install_rejects_range_ending_mid_pair() {
+    // `start work` … `call-a call` is inside the range; its
+    // `FunctionCallOutput` sits after the range end, so the
+    // prune would strand the output.
+    let history = vec![
+        user_message("m1", "start work"),
+        function_call("call-a", "shell", r#"{"cmd":"ls"}"#),
+        function_call_output("call-a", "entries"),
+        assistant_message("m4", "end work"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "start work".into(),
+        to_pattern: r#""cmd":"ls""#.into(),
+        ..sample_args()
+    };
+    let err = build_prune_install(&history, &flags, args).unwrap_err();
+    assert_eq!(err, GuardError::MalformedRange);
+}
+
+#[test]
+fn build_prune_install_rejects_range_starting_mid_pair() {
+    // The `FunctionCall` with matching output lives outside the
+    // range on the low side, while a second orphan call sits
+    // inside the range — pruning would leave a dangling call
+    // whose output is outside the archived window.
+    let history = vec![
+        user_message("m1", "first"),
+        function_call("call-a", "shell", r#"{"cmd":"ls"}"#),
+        function_call_output("call-a", "entries"),
+        function_call("call-b", "shell", r#"{"cmd":"inside-range"}"#),
+        assistant_message("m2", "done"),
+        function_call_output("call-b", "end-result"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: r#""cmd":"inside-range""#.into(),
+        to_pattern: "done".into(),
+        ..sample_args()
+    };
+    let err = build_prune_install(&history, &flags, args).unwrap_err();
+    assert_eq!(err, GuardError::MalformedRange);
+}
+
+#[test]
+fn build_prune_install_returns_internal_error_on_flags_length_mismatch() {
+    // Previously this path used `assert_eq!` and panicked; the
+    // production path must surface a deterministic error instead.
+    let history = vec![user_message("m1", "hello"), user_message("m2", "goodbye")];
+    let flags = vec![false]; // intentionally mismatched
+    let err = build_prune_install(&history, &flags, sample_args()).unwrap_err();
+    assert!(
+        matches!(err, GuardError::Internal { .. }),
+        "expected Internal error, got {err:?}"
+    );
 }
