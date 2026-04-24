@@ -1514,3 +1514,93 @@ async fn record_initial_history_resumed_replaced_incomplete_compacted_turn_clear
     );
     assert!(session.reference_context_item().await.is_none());
 }
+
+#[tokio::test]
+async fn reconstruct_history_bonsai_archive_payload_survives_resume() {
+    // Persisting a `CompactedItem { bonsai_archive: Some(..) }`
+    // must round-trip through the rollout reconstruction path:
+    // the placeholder-bearing replacement history appears in the
+    // reconstructed live history, and the archive payload itself
+    // is recoverable for retrieve-by-anchor.
+    let (session, turn_context) = make_session_and_context().await;
+
+    // Build a prune install so the test uses the same payload
+    // shape that production code produces.
+    let original_history = vec![
+        user_message("hello from the past"),
+        assistant_message("reply in the past"),
+        user_message("goodbye past"),
+    ];
+    let flags = vec![false; original_history.len()];
+    let args = crate::context_bonsai::PruneArgs {
+        from_pattern: "hello from the past".into(),
+        to_pattern: "goodbye past".into(),
+        summary: "archived historical exchange".into(),
+        index_terms: vec!["history".into(), "past".into()],
+        reason: None,
+    };
+    let install = crate::context_bonsai::build_prune_install(&original_history, &flags, args)
+        .expect("prune install should succeed");
+    let compacted_item = install.compacted_item.clone();
+    let expected_anchor = install.anchor_id.clone();
+    let expected_range_end = install.range_end_id.clone();
+    let expected_replacement_history = install.replacement_history.clone();
+
+    // Serialize + deserialize the rollout item to simulate a
+    // resume from disk. Reconstruction must continue to see the
+    // archive payload on the other side.
+    let rollout_item_serialized = serde_json::to_string(&RolloutItem::Compacted(compacted_item))
+        .expect("serialize compacted rollout item");
+    let rolled: RolloutItem =
+        serde_json::from_str(&rollout_item_serialized).expect("deserialize rollout item");
+    let RolloutItem::Compacted(round_tripped) = rolled.clone() else {
+        panic!("expected RolloutItem::Compacted after round trip");
+    };
+    assert_eq!(
+        round_tripped
+            .bonsai_archive
+            .as_ref()
+            .map(|payload| payload.meta.anchor_id.clone()),
+        Some(expected_anchor.clone()),
+        "anchor_id must survive serde round trip",
+    );
+    assert_eq!(
+        round_tripped
+            .bonsai_archive
+            .as_ref()
+            .map(|payload| payload.archived_history.len()),
+        Some(original_history.len()),
+        "archived_history must survive serde round trip",
+    );
+
+    // Now feed the rolled-back rollout item into the live
+    // reconstruction path and confirm the placeholder-bearing
+    // replacement history is materialized verbatim.
+    let rollout_items = vec![rolled];
+    session
+        .record_initial_history(InitialHistory::Resumed(ResumedHistory {
+            conversation_id: ThreadId::default(),
+            history: rollout_items.clone(),
+            rollout_path: PathBuf::from("/tmp/resume-bonsai.jsonl"),
+        }))
+        .await;
+
+    let history = session.clone_history().await;
+    assert_eq!(history.raw_items(), expected_replacement_history.as_slice());
+
+    // The archive payload is recoverable from the persisted
+    // rollout items via the wrapper helper.
+    let compactions: Vec<_> = rollout_items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::Compacted(compacted) => Some(compacted.clone()),
+            _ => None,
+        })
+        .collect();
+    let found = crate::context_bonsai::find_archive_by_anchor(&compactions, &expected_anchor)
+        .expect("archive recoverable after reconstruction");
+    assert_eq!(found.meta.range_end_id, expected_range_end);
+    assert_eq!(found.archived_history, original_history);
+
+    let _ = turn_context;
+}
