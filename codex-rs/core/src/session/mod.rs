@@ -2975,6 +2975,13 @@ impl Session {
         input: &[UserInput],
         response_item: ResponseItem,
     ) {
+        // Advance the Context Bonsai turn counter at the user-turn
+        // boundary so the same-step retrieve guard in
+        // `apply_bonsai_retrieve` can distinguish a retrieve issued
+        // in the same turn that produced the archive from one
+        // issued in a later turn.
+        self.bonsai_turn_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Persist the user message to history, but emit the turn item from `UserInput` so
         // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
         // those spans, and `record_response_item_and_emit_turn_item` would drop them.
