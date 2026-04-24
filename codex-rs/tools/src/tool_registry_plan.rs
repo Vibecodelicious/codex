@@ -26,6 +26,8 @@ use crate::create_apply_patch_json_tool;
 use crate::create_close_agent_tool_v1;
 use crate::create_close_agent_tool_v2;
 use crate::create_code_mode_tool;
+use crate::create_context_bonsai_prune_tool;
+use crate::create_context_bonsai_retrieve_tool;
 use crate::create_exec_command_tool;
 use crate::create_followup_task_tool;
 use crate::create_image_generation_tool;
@@ -217,6 +219,28 @@ pub fn build_tool_registry_plan(
         config.code_mode_enabled,
     );
     plan.register_handler("update_plan", ToolHandlerKind::Plan);
+
+    // Context Bonsai prune/retrieve are always registered so the
+    // model can archive completed history ranges and restore them
+    // on demand via the canonical replacement-history seam.
+    plan.push_spec(
+        create_context_bonsai_prune_tool(),
+        /*supports_parallel_tool_calls*/ false,
+        config.code_mode_enabled,
+    );
+    plan.register_handler(
+        crate::CONTEXT_BONSAI_PRUNE_TOOL_NAME,
+        ToolHandlerKind::ContextBonsaiPrune,
+    );
+    plan.push_spec(
+        create_context_bonsai_retrieve_tool(),
+        /*supports_parallel_tool_calls*/ false,
+        config.code_mode_enabled,
+    );
+    plan.register_handler(
+        crate::CONTEXT_BONSAI_RETRIEVE_TOOL_NAME,
+        ToolHandlerKind::ContextBonsaiRetrieve,
+    );
 
     if config.has_environment && config.js_repl_enabled {
         plan.push_spec(

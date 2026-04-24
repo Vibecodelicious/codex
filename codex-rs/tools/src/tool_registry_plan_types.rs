@@ -16,6 +16,8 @@ pub enum ToolHandlerKind {
     CloseAgentV2,
     CodeModeExecute,
     CodeModeWait,
+    ContextBonsaiPrune,
+    ContextBonsaiRetrieve,
     DynamicTool,
     FollowupTaskV2,
     JsRepl,
