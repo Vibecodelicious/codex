@@ -1,5 +1,6 @@
 pub(crate) mod agent_jobs;
 pub(crate) mod apply_patch;
+pub(crate) mod context_bonsai;
 mod dynamic;
 mod js_repl;
 mod list_dir;
@@ -34,6 +35,8 @@ use crate::session::session::Session;
 pub(crate) use crate::tools::code_mode::CodeModeExecuteHandler;
 pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
 pub use apply_patch::ApplyPatchHandler;
+pub use context_bonsai::ContextBonsaiPruneHandler;
+pub use context_bonsai::ContextBonsaiRetrieveHandler;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 pub use dynamic::DynamicToolHandler;

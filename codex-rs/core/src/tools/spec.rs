@@ -79,6 +79,8 @@ pub(crate) fn build_specs_with_discoverable_tools(
     use crate::tools::handlers::ApplyPatchHandler;
     use crate::tools::handlers::CodeModeExecuteHandler;
     use crate::tools::handlers::CodeModeWaitHandler;
+    use crate::tools::handlers::ContextBonsaiPruneHandler;
+    use crate::tools::handlers::ContextBonsaiRetrieveHandler;
     use crate::tools::handlers::DynamicToolHandler;
     use crate::tools::handlers::JsReplHandler;
     use crate::tools::handlers::JsReplResetHandler;
@@ -205,6 +207,12 @@ pub(crate) fn build_specs_with_discoverable_tools(
             }
             ToolHandlerKind::CodeModeWait => {
                 builder.register_handler(handler.name, code_mode_wait_handler.clone());
+            }
+            ToolHandlerKind::ContextBonsaiPrune => {
+                builder.register_handler(handler.name, Arc::new(ContextBonsaiPruneHandler));
+            }
+            ToolHandlerKind::ContextBonsaiRetrieve => {
+                builder.register_handler(handler.name, Arc::new(ContextBonsaiRetrieveHandler));
             }
             ToolHandlerKind::DynamicTool => {
                 builder.register_handler(handler.name, dynamic_tool_handler.clone());
