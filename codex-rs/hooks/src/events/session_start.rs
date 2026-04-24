@@ -79,12 +79,20 @@ pub(crate) async fn run(
     request: SessionStartRequest,
     turn_id: Option<String>,
 ) -> SessionStartOutcome {
-    // Context Bonsai system guidance is injected unconditionally
-    // at session start so the model learns about the prune/retrieve
-    // tools and the archive-by-anchor contract without waiting for
-    // any user-authored hook to fire. The exact wording is owned
-    // by the side crate so every port stays in sync.
-    let bonsai_guidance = codex_context_bonsai::BONSAI_GUIDANCE.to_string();
+    // Context Bonsai system guidance is injected on Startup and
+    // Clear so the model learns about the prune/retrieve tools and
+    // the archive-by-anchor contract without waiting for any
+    // user-authored hook to fire. On Resume the guidance is
+    // already in the replayed transcript — re-injecting would
+    // stack one extra `[context-bonsai]` developer row per
+    // resume. The exact wording is owned by the side crate so
+    // every port stays in sync.
+    let bonsai_guidance = match request.source {
+        SessionStartSource::Startup | SessionStartSource::Clear => {
+            vec![codex_context_bonsai::BONSAI_GUIDANCE.to_string()]
+        }
+        SessionStartSource::Resume => Vec::new(),
+    };
 
     let matched = dispatcher::select_handlers(
         handlers,
@@ -96,7 +104,7 @@ pub(crate) async fn run(
             hook_events: Vec::new(),
             should_stop: false,
             stop_reason: None,
-            additional_contexts: vec![bonsai_guidance],
+            additional_contexts: bonsai_guidance,
         };
     }
 
@@ -116,7 +124,7 @@ pub(crate) async fn run(
                     turn_id,
                     format!("failed to serialize session start hook input: {error}"),
                 ),
-                vec![bonsai_guidance],
+                bonsai_guidance,
             );
         }
     };
@@ -135,7 +143,7 @@ pub(crate) async fn run(
     let stop_reason = results
         .iter()
         .find_map(|result| result.data.stop_reason.clone());
-    let mut additional_contexts = vec![bonsai_guidance];
+    let mut additional_contexts = bonsai_guidance;
     additional_contexts.extend(common::flatten_additional_contexts(
         results
             .iter()
@@ -395,6 +403,31 @@ mod tests {
         assert_eq!(
             outcome.additional_contexts[0],
             codex_context_bonsai::BONSAI_GUIDANCE
+        );
+    }
+
+    #[tokio::test]
+    async fn bonsai_guidance_is_not_re_injected_on_resume() {
+        // On Resume the guidance is already in the replayed
+        // transcript; re-injecting would stack one extra
+        // `[context-bonsai]` developer row per resume.
+        let request = SessionStartRequest {
+            session_id: ThreadId::default(),
+            cwd: test_path_buf("/tmp/cwd").abs(),
+            transcript_path: None,
+            model: "gpt-test".to_string(),
+            permission_mode: "auto".to_string(),
+            source: SessionStartSource::Resume,
+        };
+        let shell = CommandShell {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string()],
+        };
+        let outcome = run(&[], &shell, request, None).await;
+        assert!(outcome.hook_events.is_empty());
+        assert!(
+            outcome.additional_contexts.is_empty(),
+            "resume must not re-inject bonsai guidance"
         );
     }
 
