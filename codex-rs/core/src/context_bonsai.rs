@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use codex_context_bonsai::BonsaiArchiveMeta;
 use codex_context_bonsai::GuardError;
 use codex_context_bonsai::MessageForMatching;
+use codex_context_bonsai::PRUNE_TOOL_NAME;
 use codex_context_bonsai::PlaceholderFields;
 use codex_context_bonsai::render_placeholder;
 use codex_context_bonsai::resolve_pattern;
@@ -80,6 +81,26 @@ pub(crate) struct PruneInstall {
     pub range_end_id: String,
 }
 
+/// Returns true iff the supplied [`ResponseItem`] is a prior
+/// `context-bonsai-prune` tool-use call (either the typed
+/// `FunctionCall` route or the `CustomToolCall` route used when
+/// MCP-bridged dispatch is in play). Used by
+/// [`project_message_for_matching`] to populate
+/// [`MessageForMatching::is_prune_wrapper`] so the side crate's
+/// `resolve_pattern` ambiguity branch can filter prune wrappers
+/// on retry without depending on `codex_protocol` types.
+///
+/// The side crate is intentionally host-neutral and does not
+/// depend on `codex_protocol`; this predicate therefore lives in
+/// the agent-repo wrapper module.
+pub(crate) fn is_prune_wrapper_response_item(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::FunctionCall { name, .. } => name == PRUNE_TOOL_NAME,
+        ResponseItem::CustomToolCall { name, .. } => name == PRUNE_TOOL_NAME,
+        _ => false,
+    }
+}
+
 /// Compute a `MessageForMatching` projection for a single
 /// [`ResponseItem`] and assign it a stable id. The caller should
 /// map over the raw history slice and produce a stable id per
@@ -94,8 +115,14 @@ pub(crate) struct PruneInstall {
 /// history) so the projector can return owned multi-field
 /// representations without forcing every caller into an owned
 /// `MessageForMatching` shape.
+///
+/// The `is_prune_wrapper` flag is populated inline via
+/// [`is_prune_wrapper_response_item`] so the side crate's
+/// `resolve_pattern` ambiguity branch can filter prior prune
+/// tool-use rows when their projected text collides with a real
+/// retry pattern.
 pub(crate) fn project_message_for_matching<'a>(
-    _item: &'a ResponseItem,
+    item: &'a ResponseItem,
     id: &'a str,
     text: &'a str,
     in_archive: bool,
@@ -106,6 +133,7 @@ pub(crate) fn project_message_for_matching<'a>(
         text,
         in_archive,
         malformed,
+        is_prune_wrapper: is_prune_wrapper_response_item(item),
     }
 }
 
