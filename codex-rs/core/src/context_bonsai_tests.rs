@@ -1,10 +1,16 @@
 use super::*;
 use codex_context_bonsai::GuardError;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::GhostCommit;
+use codex_protocol::models::LocalShellAction;
+use codex_protocol::models::LocalShellExecAction;
+use codex_protocol::models::LocalShellStatus;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::RolloutItem;
 
 fn user_message(id: &str, text: &str) -> ResponseItem {
@@ -326,9 +332,11 @@ fn extract_text_returns_reasoning_content_for_matching() {
         encrypted_content: None,
     };
     let flags = [false];
+    let text = extract_text(&item);
     let projections = [project_message_for_matching(
         &item,
         "reasoning-1",
+        text.as_str(),
         false,
         false,
     )];
@@ -466,4 +474,229 @@ fn build_prune_install_returns_internal_error_on_flags_length_mismatch() {
         matches!(err, GuardError::Internal { .. }),
         "expected Internal error, got {err:?}"
     );
+}
+
+// --- Pattern Matching Contract: extract_text per-variant coverage ---
+
+#[test]
+fn extract_text_includes_function_call_name_and_arguments() {
+    // Spec: tool-call name AND input MUST both be reachable by
+    // pattern. This is the core regression guard for CO1.
+    let item = ResponseItem::FunctionCall {
+        id: None,
+        name: "context-bonsai-prune".to_string(),
+        namespace: None,
+        arguments: r#"{"from_pattern":"X"}"#.to_string(),
+        call_id: "call-1".to_string(),
+    };
+    let projected = extract_text(&item);
+    assert!(
+        projected.contains("context-bonsai-prune"),
+        "expected name to appear in projection, got {projected:?}"
+    );
+    assert!(
+        projected.contains("from_pattern"),
+        "expected arguments to appear in projection, got {projected:?}"
+    );
+}
+
+#[test]
+fn extract_text_includes_function_call_output_body() {
+    // Spec: tool-call output body MUST be reachable.
+    let item = ResponseItem::FunctionCallOutput {
+        call_id: "call-1".to_string(),
+        output: FunctionCallOutputPayload {
+            body: FunctionCallOutputBody::Text("compilation succeeded".to_string()),
+            success: Some(true),
+        },
+    };
+    let projected = extract_text(&item);
+    assert!(
+        projected.contains("compilation succeeded"),
+        "expected output body to appear in projection, got {projected:?}"
+    );
+}
+
+#[test]
+fn extract_text_includes_custom_tool_call_name_and_input() {
+    let item = ResponseItem::CustomToolCall {
+        id: None,
+        status: None,
+        call_id: "call-1".to_string(),
+        name: "freeform-shell".to_string(),
+        input: r#"{"cmd":"ls"}"#.to_string(),
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("freeform-shell"));
+    assert!(projected.contains("\"cmd\":\"ls\""));
+}
+
+#[test]
+fn extract_text_includes_custom_tool_call_output_name_and_body() {
+    let item = ResponseItem::CustomToolCallOutput {
+        call_id: "call-1".to_string(),
+        name: Some("freeform-shell".to_string()),
+        output: FunctionCallOutputPayload {
+            body: FunctionCallOutputBody::Text("custom output text".to_string()),
+            success: Some(true),
+        },
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("freeform-shell"));
+    assert!(projected.contains("custom output text"));
+}
+
+#[test]
+fn extract_text_includes_tool_search_call_execution_and_arguments() {
+    let item = ResponseItem::ToolSearchCall {
+        id: None,
+        call_id: Some("call-1".to_string()),
+        status: None,
+        execution: "exec-grep".to_string(),
+        arguments: serde_json::json!({"pattern": "needle"}),
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("exec-grep"));
+    assert!(projected.contains("needle"));
+}
+
+#[test]
+fn extract_text_includes_tool_search_output_status_and_tools() {
+    let item = ResponseItem::ToolSearchOutput {
+        call_id: Some("call-1".to_string()),
+        status: "completed".to_string(),
+        execution: "exec-grep".to_string(),
+        tools: vec![serde_json::json!({"name": "bonsai-tool"})],
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("exec-grep"));
+    assert!(projected.contains("completed"));
+    assert!(projected.contains("bonsai-tool"));
+}
+
+#[test]
+fn extract_text_includes_local_shell_call_command_and_cwd() {
+    let item = ResponseItem::LocalShellCall {
+        id: None,
+        call_id: Some("call-1".to_string()),
+        status: LocalShellStatus::Completed,
+        action: LocalShellAction::Exec(LocalShellExecAction {
+            command: vec!["ls".to_string(), "-la".to_string()],
+            timeout_ms: None,
+            working_directory: Some("/tmp/work".to_string()),
+            env: None,
+            user: None,
+        }),
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("ls -la"));
+    assert!(projected.contains("/tmp/work"));
+}
+
+#[test]
+fn extract_text_includes_web_search_call_query() {
+    let item = ResponseItem::WebSearchCall {
+        id: None,
+        status: None,
+        action: Some(WebSearchAction::Search {
+            query: Some("rust async runtime".to_string()),
+            queries: Some(vec!["tokio".to_string(), "async-std".to_string()]),
+        }),
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("rust async runtime"));
+    assert!(projected.contains("tokio|async-std"));
+}
+
+#[test]
+fn extract_text_includes_image_generation_revised_prompt_and_result_len() {
+    let item = ResponseItem::ImageGenerationCall {
+        id: "ig_1".to_string(),
+        status: "completed".to_string(),
+        revised_prompt: Some("A gray tabby cat".to_string()),
+        result: "base64payload".to_string(),
+    };
+    let projected = extract_text(&item);
+    assert!(projected.contains("A gray tabby cat"));
+    assert!(projected.contains("result_len:13"));
+    // Raw result body MUST NOT bleed into matching surface.
+    assert!(
+        !projected.contains("base64payload"),
+        "raw result body must not appear, got {projected:?}"
+    );
+}
+
+#[test]
+fn extract_text_empty_for_internal_variants() {
+    // GhostSnapshot, Compaction, and Other are not model-visible
+    // conversational content; their projection MUST stay empty.
+    let ghost = ResponseItem::GhostSnapshot {
+        ghost_commit: GhostCommit::new(
+            "deadbeef".to_string(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let compaction = ResponseItem::Compaction {
+        encrypted_content: "blob".to_string(),
+    };
+    let other = ResponseItem::Other;
+    assert_eq!(extract_text(&ghost), "");
+    assert_eq!(extract_text(&compaction), "");
+    assert_eq!(extract_text(&other), "");
+}
+
+#[test]
+fn build_prune_install_matches_by_tool_name() {
+    // End-to-end: tool name is now searchable via `tool:<name>`
+    // because `extract_text` includes the FunctionCall name field.
+    let history = vec![
+        user_message("m1", "start work"),
+        function_call("call-a", "shell", r#"{"cmd":"ls"}"#),
+        function_call_output("call-a", "entries"),
+        assistant_message("m4", "end work"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "tool:shell".into(),
+        to_pattern: "end work".into(),
+        ..sample_args()
+    };
+    let install = build_prune_install(&history, &flags, args)
+        .expect("tool name must be reachable by `tool:<name>` pattern");
+    // FunctionCall + FunctionCallOutput + assistant_message archived.
+    let payload = install
+        .compacted_item
+        .bonsai_archive
+        .as_ref()
+        .expect("archive present");
+    assert_eq!(payload.archived_history.len(), 3);
+}
+
+#[test]
+fn build_prune_install_matches_by_tool_output_body() {
+    // End-to-end: tool output body is searchable because
+    // `extract_text` projects the `FunctionCallOutput` body.
+    let history = vec![
+        user_message("m1", "start work"),
+        function_call("call-a", "shell", r#"{"cmd":"ls"}"#),
+        function_call_output("call-a", "entries"),
+        assistant_message("m4", "end work"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "start work".into(),
+        to_pattern: "entries".into(),
+        ..sample_args()
+    };
+    let install = build_prune_install(&history, &flags, args)
+        .expect("output body must be reachable by substring");
+    let payload = install
+        .compacted_item
+        .bonsai_archive
+        .as_ref()
+        .expect("archive present");
+    // Archived: m1 + FunctionCall + FunctionCallOutput = 3 items.
+    assert_eq!(payload.archived_history.len(), 3);
 }

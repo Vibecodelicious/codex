@@ -30,9 +30,12 @@ use codex_context_bonsai::validate_index_terms;
 use codex_context_bonsai::validate_range;
 use codex_context_bonsai::validate_summary;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::LocalShellAction;
+use codex_protocol::models::LocalShellExecAction;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::BonsaiArchivePayload;
 use codex_protocol::protocol::CompactedItem;
 
@@ -85,70 +88,169 @@ pub(crate) struct PruneInstall {
 ///
 /// `malformed` is pre-computed by [`compute_malformed_flags`] so
 /// this helper stays synchronous and cheap.
+///
+/// `text` is borrowed from a caller-owned buffer (typically a
+/// `Vec<String>` produced by mapping [`extract_text`] over the
+/// history) so the projector can return owned multi-field
+/// representations without forcing every caller into an owned
+/// `MessageForMatching` shape.
 pub(crate) fn project_message_for_matching<'a>(
-    item: &'a ResponseItem,
+    _item: &'a ResponseItem,
     id: &'a str,
+    text: &'a str,
     in_archive: bool,
     malformed: bool,
 ) -> MessageForMatching<'a> {
     MessageForMatching {
         id,
-        text: extract_text(item),
+        text,
         in_archive,
         malformed,
     }
 }
 
-/// Extract a human-visible text projection for pattern matching.
-/// Returns a reference to a field of the enum variant where
-/// possible; otherwise returns an empty slice so the row simply
-/// does not match any pattern.
+/// Extract an owned text projection for pattern matching.
 ///
-/// Reasoning items surface their first available reasoning-text
-/// chunk (or summary as fallback) so that prune patterns can
-/// target reasoning content per the shared spec.
-fn extract_text(item: &ResponseItem) -> &str {
+/// Per the shared Context Bonsai Pattern Matching Contract, this
+/// MUST emit non-empty searchable text for every `ResponseItem`
+/// variant that represents a model-visible tool-call name, input,
+/// or output. Variants that are not model-visible (internal
+/// snapshots, host compaction marker, unknown serde catch-all)
+/// project to the empty string with a comment explaining why.
+///
+/// The function returns `String` (owned) because several variants
+/// must compose multi-field representations that have no
+/// single-field borrow available. `build_prune_install`
+/// materializes a `Vec<String>` once and lends each entry to the
+/// `MessageForMatching` slice via `&projected[i]`.
+fn extract_text(item: &ResponseItem) -> String {
     match item {
         ResponseItem::Message { content, .. } => content
             .iter()
             .find_map(|c| match c {
                 ContentItem::InputText { text } | ContentItem::OutputText { text } => {
-                    Some(text.as_str())
+                    Some(text.clone())
                 }
                 ContentItem::InputImage { .. } => None,
             })
-            .unwrap_or(""),
-        ResponseItem::FunctionCall { arguments, .. } => arguments.as_str(),
-        ResponseItem::CustomToolCall { input, .. } => input.as_str(),
+            .unwrap_or_default(),
         ResponseItem::Reasoning {
             summary, content, ..
         } => {
             if let Some(items) = content.as_ref()
-                && let Some(text) = items.iter().map(|c| match c {
-                    ReasoningItemContent::ReasoningText { text }
-                    | ReasoningItemContent::Text { text } => text.as_str(),
-                }).next()
+                && let Some(text) = items
+                    .iter()
+                    .map(|c| match c {
+                        ReasoningItemContent::ReasoningText { text }
+                        | ReasoningItemContent::Text { text } => text.clone(),
+                    })
+                    .next()
             {
                 return text;
             }
             summary
                 .iter()
                 .map(|s| match s {
-                    ReasoningItemReasoningSummary::SummaryText { text } => text.as_str(),
+                    ReasoningItemReasoningSummary::SummaryText { text } => text.clone(),
                 })
                 .next()
-                .unwrap_or("")
+                .unwrap_or_default()
         }
-        ResponseItem::CustomToolCallOutput { .. }
-        | ResponseItem::FunctionCallOutput { .. }
-        | ResponseItem::ToolSearchCall { .. }
-        | ResponseItem::ToolSearchOutput { .. }
-        | ResponseItem::LocalShellCall { .. }
-        | ResponseItem::GhostSnapshot { .. }
-        | ResponseItem::WebSearchCall { .. }
-        | ResponseItem::ImageGenerationCall { .. }
-        | ResponseItem::Compaction { .. }
-        | ResponseItem::Other => "",
+        ResponseItem::FunctionCall {
+            name,
+            namespace,
+            arguments,
+            ..
+        } => {
+            let namespace_line = match namespace.as_deref() {
+                Some(ns) => format!("namespace:{ns}\n"),
+                None => String::new(),
+            };
+            format!("tool:{name}\n{namespace_line}input:{arguments}")
+        }
+        ResponseItem::FunctionCallOutput { call_id, output } => {
+            let body = output.body.to_text().unwrap_or_default();
+            format!("tool_output:{call_id}\noutput:{body}")
+        }
+        ResponseItem::CustomToolCall { name, input, .. } => {
+            format!("custom_tool:{name}\ninput:{input}")
+        }
+        ResponseItem::CustomToolCallOutput {
+            call_id: _,
+            name,
+            output,
+        } => {
+            let body = output.body.to_text().unwrap_or_default();
+            let name_str = name.as_deref().unwrap_or("");
+            format!("custom_tool_output:{name_str}\noutput:{body}")
+        }
+        ResponseItem::ToolSearchCall {
+            execution,
+            arguments,
+            ..
+        } => {
+            let args_str = serde_json::to_string(arguments).unwrap_or_default();
+            format!("tool_search:{execution}\narguments:{args_str}")
+        }
+        ResponseItem::ToolSearchOutput {
+            execution,
+            status,
+            tools,
+            ..
+        } => {
+            let tools_str = serde_json::to_string(tools).unwrap_or_default();
+            format!("tool_search_output:{execution}\nstatus:{status}\ntools:{tools_str}")
+        }
+        ResponseItem::LocalShellCall { action, .. } => {
+            let LocalShellAction::Exec(LocalShellExecAction {
+                command,
+                working_directory,
+                ..
+            }) = action;
+            let cmd = command.join(" ");
+            let cwd = working_directory.as_deref().unwrap_or("");
+            format!("shell:{cmd}\ncwd:{cwd}")
+        }
+        ResponseItem::WebSearchCall { action, .. } => match action {
+            Some(WebSearchAction::Search { query, queries }) => {
+                let q = query.clone().unwrap_or_default();
+                let qs = queries
+                    .as_deref()
+                    .map(|q| q.join("|"))
+                    .unwrap_or_default();
+                format!("web_search:{q}\nqueries:{qs}")
+            }
+            Some(WebSearchAction::OpenPage { url }) => {
+                let u = url.clone().unwrap_or_default();
+                format!("web_open:{u}")
+            }
+            Some(WebSearchAction::FindInPage { url, pattern }) => {
+                let u = url.clone().unwrap_or_default();
+                let p = pattern.clone().unwrap_or_default();
+                format!("web_find:{u}\npattern:{p}")
+            }
+            Some(WebSearchAction::Other) => String::new(),
+            None => String::new(),
+        },
+        ResponseItem::ImageGenerationCall {
+            revised_prompt,
+            result,
+            ..
+        } => {
+            let prompt = revised_prompt.as_deref().unwrap_or("");
+            let result_len = result.len();
+            format!("image_generation:{prompt}\nresult_len:{result_len}")
+        }
+        // not model-visible: ghost snapshots are harness-internal
+        // commit pointers used for rollback, never shown to the
+        // model as conversational content.
+        ResponseItem::GhostSnapshot { .. } => String::new(),
+        // not model-visible: host-compaction marker carries only
+        // an opaque encrypted blob; it does not represent
+        // pattern-matchable transcript content.
+        ResponseItem::Compaction { .. } => String::new(),
+        // unknown variant via #[serde(other)]: nothing to project.
+        ResponseItem::Other => String::new(),
     }
 }
 
@@ -221,11 +323,10 @@ fn stable_hashed_id(item: &ResponseItem, index: usize) -> String {
     let role = item_role(item);
     let kind = item_kind_tag(item);
     let text = extract_text(item);
-    let text_window = text
-        .char_indices()
-        .nth(ANCHOR_TEXT_HASH_WINDOW)
-        .map(|(byte_idx, _)| &text[..byte_idx])
-        .unwrap_or(text);
+    let text_window = match text.char_indices().nth(ANCHOR_TEXT_HASH_WINDOW) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text.as_str(),
+    };
 
     let mut hasher = DefaultHasher::new();
     hasher.write(role.as_bytes());
@@ -546,16 +647,24 @@ pub(crate) fn build_prune_install(
         .map(|(idx, item)| default_item_id(item, idx))
         .collect();
 
+    // Materialize the projected text for every item once so the
+    // owned `String`s outlive both `compute_malformed_flags` and
+    // the `resolve_pattern` / `validate_range` chain. The
+    // `MessageForMatching` slice borrows from this `Vec` via
+    // `&projected_text[i]`.
+    let projected_text: Vec<String> = history.iter().map(extract_text).collect();
+
     // First pass: compute global orphan-pairing flags so
     // `resolve_pattern` never returns a malformed candidate.
     let global_malformed = compute_malformed_flags(history, archived_flags)?;
     let projections: Vec<MessageForMatching<'_>> = history
         .iter()
         .zip(ids.iter())
+        .zip(projected_text.iter())
         .zip(archived_flags.iter())
         .zip(global_malformed.iter())
-        .map(|(((item, id), archived), malformed)| {
-            project_message_for_matching(item, id.as_str(), *archived, *malformed)
+        .map(|((((item, id), text), archived), malformed)| {
+            project_message_for_matching(item, id.as_str(), text.as_str(), *archived, *malformed)
         })
         .collect();
 
@@ -570,10 +679,11 @@ pub(crate) fn build_prune_install(
     let range_projections: Vec<MessageForMatching<'_>> = history
         .iter()
         .zip(ids.iter())
+        .zip(projected_text.iter())
         .zip(archived_flags.iter())
         .zip(range_malformed.iter())
-        .map(|(((item, id), archived), malformed)| {
-            project_message_for_matching(item, id.as_str(), *archived, *malformed)
+        .map(|((((item, id), text), archived), malformed)| {
+            project_message_for_matching(item, id.as_str(), text.as_str(), *archived, *malformed)
         })
         .collect();
     validate_range(&range_projections, &start, &end)?;
