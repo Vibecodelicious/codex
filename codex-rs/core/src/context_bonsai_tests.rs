@@ -700,3 +700,171 @@ fn build_prune_install_matches_by_tool_output_body() {
     // Archived: m1 + FunctionCall + FunctionCallOutput = 3 items.
     assert_eq!(payload.archived_history.len(), 3);
 }
+
+// --- Prune-wrapper predicate + end-to-end ambiguity-filter tests ---
+
+fn custom_tool_call(call_id: &str, name: &str, input: &str) -> ResponseItem {
+    ResponseItem::CustomToolCall {
+        id: None,
+        status: None,
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        input: input.to_string(),
+    }
+}
+
+#[test]
+fn is_prune_wrapper_response_item_true_for_function_call_with_prune_name() {
+    let item = function_call(
+        "call-1",
+        "context-bonsai-prune",
+        r#"{"from_pattern":"older"}"#,
+    );
+    assert!(is_prune_wrapper_response_item(&item));
+}
+
+#[test]
+fn is_prune_wrapper_response_item_true_for_custom_tool_call_with_prune_name() {
+    let item = custom_tool_call(
+        "call-1",
+        "context-bonsai-prune",
+        r#"{"from_pattern":"older"}"#,
+    );
+    assert!(is_prune_wrapper_response_item(&item));
+}
+
+#[test]
+fn is_prune_wrapper_response_item_false_for_function_call_with_other_name() {
+    let item = function_call("call-1", "shell", r#"{"cmd":"ls"}"#);
+    assert!(!is_prune_wrapper_response_item(&item));
+}
+
+#[test]
+fn is_prune_wrapper_response_item_false_for_custom_tool_call_with_other_name() {
+    let item = custom_tool_call("call-1", "freeform-shell", r#"{"cmd":"ls"}"#);
+    assert!(!is_prune_wrapper_response_item(&item));
+}
+
+#[test]
+fn is_prune_wrapper_response_item_false_for_non_call_variants() {
+    let msg = user_message("m1", "context-bonsai-prune mention in user text");
+    assert!(!is_prune_wrapper_response_item(&msg));
+
+    let assistant = assistant_message("m2", "I should call context-bonsai-prune next");
+    assert!(!is_prune_wrapper_response_item(&assistant));
+
+    let reasoning = ResponseItem::Reasoning {
+        id: String::new(),
+        summary: vec![ReasoningItemReasoningSummary::SummaryText {
+            text: "reasoning text".to_string(),
+        }],
+        content: None,
+        encrypted_content: None,
+    };
+    assert!(!is_prune_wrapper_response_item(&reasoning));
+
+    let output = function_call_output("call-1", "any output text");
+    assert!(!is_prune_wrapper_response_item(&output));
+
+    let other = ResponseItem::Other;
+    assert!(!is_prune_wrapper_response_item(&other));
+}
+
+#[test]
+fn build_prune_install_filters_function_call_prune_wrapper_on_ambiguous_retry() {
+    // Reproduces the production self-poisoning bug: a prior
+    // failed `context-bonsai-prune` FunctionCall is in history
+    // and its serialized arguments carry the same substring
+    // ("older") as the real user message the model wants to
+    // anchor on. Without the wrapper filter, `from_pattern: "older"`
+    // would resolve to two matches and the retry would fail with
+    // GuardError::Ambiguous. With the filter, the real user
+    // message wins.
+    let history = vec![
+        user_message("m0", "intro"),
+        function_call(
+            "call-prior",
+            "context-bonsai-prune",
+            r#"{"from_pattern":"older","to_pattern":"goodbye now"}"#,
+        ),
+        function_call_output("call-prior", "error: from_pattern was ambiguous"),
+        user_message("m1", "please prune the older block"),
+        assistant_message("m2", "reply one"),
+        user_message("m3", "reply two"),
+        assistant_message("m4", "goodbye now"),
+        user_message("m5", "after"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "older".into(),
+        to_pattern: "goodbye now".into(),
+        ..sample_args()
+    };
+    let install = build_prune_install(&history, &flags, args)
+        .expect("wrapper filter must let the real user message win");
+    let payload = install
+        .compacted_item
+        .bonsai_archive
+        .as_ref()
+        .expect("archive present");
+    // The archive must start at the real user message ("m1"),
+    // NOT at the prior wrapper. The first archived row should
+    // be a user Message, not a FunctionCall.
+    assert!(
+        matches!(
+            payload.archived_history[0],
+            ResponseItem::Message { ref role, .. } if role == "user"
+        ),
+        "expected real user message at archive start, got {:?}",
+        payload.archived_history[0]
+    );
+}
+
+#[test]
+fn build_prune_install_filters_custom_tool_call_prune_wrapper_on_ambiguous_retry() {
+    // Same scenario but the prior wrapper is a CustomToolCall
+    // (covers the MCP-bridged dispatch path). The filter must
+    // recognize both call shapes.
+    let history = vec![
+        user_message("m0", "intro"),
+        custom_tool_call(
+            "call-prior",
+            "context-bonsai-prune",
+            r#"{"from_pattern":"older","to_pattern":"goodbye now"}"#,
+        ),
+        ResponseItem::CustomToolCallOutput {
+            call_id: "call-prior".to_string(),
+            name: Some("context-bonsai-prune".to_string()),
+            output: FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::Text("error: ambiguous".to_string()),
+                success: Some(false),
+            },
+        },
+        user_message("m1", "please prune the older block"),
+        assistant_message("m2", "reply one"),
+        user_message("m3", "reply two"),
+        assistant_message("m4", "goodbye now"),
+        user_message("m5", "after"),
+    ];
+    let flags = vec![false; history.len()];
+    let args = PruneArgs {
+        from_pattern: "older".into(),
+        to_pattern: "goodbye now".into(),
+        ..sample_args()
+    };
+    let install = build_prune_install(&history, &flags, args)
+        .expect("wrapper filter must let the real user message win");
+    let payload = install
+        .compacted_item
+        .bonsai_archive
+        .as_ref()
+        .expect("archive present");
+    assert!(
+        matches!(
+            payload.archived_history[0],
+            ResponseItem::Message { ref role, .. } if role == "user"
+        ),
+        "expected real user message at archive start, got {:?}",
+        payload.archived_history[0]
+    );
+}
